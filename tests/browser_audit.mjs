@@ -273,7 +273,8 @@ assert.equal(await page.locator('.pet-gallery-card').count(),15);
 const galleryImages=page.locator('.pet-gallery-card .pet-sprite');
 assert.equal(await galleryImages.count(),45);
 await galleryImages.evaluateAll(images=>images.forEach(image=>image.loading='eager'));
-await page.waitForFunction(()=>[...document.querySelectorAll('.pet-gallery-card .pet-sprite')].every(image=>image.complete&&image.naturalWidth>0));
+await page.waitForFunction(()=>[...document.querySelectorAll('.pet-gallery-card .pet-sprite')]
+ .every(image=>image.complete&&image.naturalWidth===96&&image.naturalHeight===96));
 assert.equal(await galleryImages.evaluateAll(images=>new Set(images.map(image=>image.src)).size),45);
 const petSearch=page.getByRole('searchbox',{name:'Найти питомца'});
 await petSearch.fill('ВИВЕРН');
@@ -282,6 +283,8 @@ await page.getByRole('button',{name:'Крупный план · Громик'}).
 const petDialog=page.getByRole('dialog',{name:'Громик'});
 await petDialog.waitFor();
 assert.equal(await petDialog.locator('.pet-sprite').count(),3);
+const previewFrames=await petDialog.locator('.pet-sprite').evaluateAll(images=>images.map(image=>image.getBoundingClientRect().width));
+assert(previewFrames[0]>0&&previewFrames.every(width=>Math.abs(width-previewFrames[0])<1),'Each age uses the same on-screen footprint');
 await page.emulateMedia({reducedMotion:'no-preference'});
 assert(await petDialog.locator('.pet-idle').evaluateAll(nodes=>nodes.every(node=>getComputedStyle(node).animationName==='idle-flap')));
 await page.emulateMedia({reducedMotion:'reduce'});

@@ -1,4 +1,4 @@
-import {petEyes} from './pet-eyes.js?v=2.14.0';
+import {petArtwork,petGridSize} from './pet-artwork.js?v=2.15.2';
 import {$,$$,state,api,esc,icon,btn,pageHead,badge,progress,modal,on,toast,fmtDate,positionTags} from './core.js?v=2.14.0';
 let lastReaction=null;
 let catalogue=null,flight=null,phraseTimer=null,accountId=null;
@@ -8,7 +8,7 @@ const petStages=[
  {level:8,label:'Хранитель'},
 ];
 const stages=level=>level>=petStages[2].level?3:level>=petStages[1].level?2:1;
-const sprite=(p,level=1)=>`/static/v2/pets/${p.id}-${stages(level)}.svg`;
+const sprite=(p,level=1)=>`/static/v2/pets/${p.id}-${stages(level)}.png`;
 const petFor=id=>catalogue?.pets.find(x=>x.id===id);
 const itemFor=id=>catalogue?.shop.find(x=>x.id===id);
 export function companionName(){return petFor(state.growth?.pet_id)?.name||'Питомец'}
@@ -29,16 +29,22 @@ const profileBadge=inventory=>{
  const item=itemFor(inventory?.badge);
  return item?`<span class="profile-cosmetic-badge badge-${item.style}" title="${esc(item.name)}" aria-label="${esc(item.name)}">${icon(item.style==='clover'?'spark':'star')}</span>`:'';
 };
+const spritePercent=pixels=>`${(pixels*100/petGridSize).toFixed(3)}%`;
+function accessoryPosition(slot,[x,y,width]){
+ return `--${slot}-x:${spritePercent(x)};--${slot}-y:${spritePercent(y)};--${slot}-width:${spritePercent(width)}`;
+}
 export function petFigure(p,level=1,equipped={},compact=false){
  if(!p)return '';
  const gear=['wings','artifact','headwear','collar','aura','backdrop'].map(slot=>itemFor(equipped[slot]));
  const classes=gear.filter(Boolean).map(i=>i.slot+'-'+i.style).join(' ');
  const stage=stages(level),[move,speed]=gesture[p.id]||gesture.dream;
- const eyes=(petEyes[p.id]?.[stage-1]||[]).map(([x,y,color])=>`<span class="pet-blink" style="--eye-x:${(x-1)*100/48}%;--eye-y:${(y-1)*100/48}%;--face:${color}"></span>`).join('');
- return `<div class="pet-figure stage-${stage} ${classes} ${compact?'pet-compact':''}" style="--pet-color:${p.color};--pet-gesture:idle-${move};--pet-cycle:${speed}s">
+ const art=petArtwork[p.id][stage-1];
+ const eyes=art.eyes.map(([x,y,width,height,color])=>`<span class="pet-blink" aria-hidden="true" style="--eye-x:${spritePercent(x)};--eye-y:${spritePercent(y)};--eye-width:${spritePercent(width)};--eye-height:${spritePercent(height)};--face:${color}"></span>`).join('');
+ const accessories=[accessoryPosition('hat',art.hat),accessoryPosition('collar',art.collar)].join(';');
+ return `<div class="pet-figure stage-${stage} ${classes} ${compact?'pet-compact':''}" style="--pet-color:${p.color};--pet-gesture:idle-${move};--pet-cycle:${speed}s;${accessories}">
  ${gear[5]?'<span class="pet-backdrop"></span>':''}<div class="pet-idle">
  <span class="pet-aura" aria-hidden="true"></span>${gear[0]?'<span class="pet-wings" aria-hidden="true"></span>':''}
- <div class="pet-frame"><img class="pet-sprite" src="${sprite(p,level)}" alt="${esc(p.name)}" width="192" height="192" loading="lazy">${eyes}</div>
+ <div class="pet-frame"><img class="pet-sprite" src="${sprite(p,level)}" alt="${esc(p.name)}" width="${petGridSize}" height="${petGridSize}" loading="lazy">${eyes}</div>
  ${gear[1]?'<span class="pet-artifact" aria-hidden="true"></span>':''}
  ${gear[2]?'<span class="pet-hat" aria-hidden="true"></span>':''}
  ${gear[3]?'<span class="pet-collar" aria-hidden="true"></span>':''}
