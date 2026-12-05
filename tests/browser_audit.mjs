@@ -273,7 +273,8 @@ assert.equal(await page.locator('.pet-gallery-card').count(),15);
 const galleryImages=page.locator('.pet-gallery-card .pet-sprite');
 assert.equal(await galleryImages.count(),45);
 await galleryImages.evaluateAll(images=>images.forEach(image=>image.loading='eager'));
-await page.waitForFunction(()=>[...document.querySelectorAll('.pet-gallery-card .pet-sprite')].every(image=>image.complete&&image.naturalWidth>0));
+await page.waitForFunction(()=>[...document.querySelectorAll('.pet-gallery-card .pet-sprite')]
+ .every(image=>image.complete&&image.naturalWidth===96&&image.naturalHeight===96));
 assert.equal(await galleryImages.evaluateAll(images=>new Set(images.map(image=>image.src)).size),45);
 const petSearch=page.getByRole('searchbox',{name:'Найти питомца'});
 await petSearch.fill('ВИВЕРН');
@@ -282,10 +283,31 @@ await page.getByRole('button',{name:'Крупный план · Громик'}).
 const petDialog=page.getByRole('dialog',{name:'Громик'});
 await petDialog.waitFor();
 assert.equal(await petDialog.locator('.pet-sprite').count(),3);
+const previewFrames=await petDialog.locator('.pet-sprite').evaluateAll(images=>images.map(image=>image.getBoundingClientRect().width));
+assert(previewFrames[0]>0&&previewFrames.every(width=>Math.abs(width-previewFrames[0])<1),'Each age uses the same on-screen footprint');
 await page.emulateMedia({reducedMotion:'no-preference'});
-assert(await petDialog.locator('.pet-idle').evaluateAll(nodes=>nodes.every(node=>getComputedStyle(node).animationName==='idle-flap')));
+assert(await petDialog.locator('.pet-idle').evaluateAll(nodes=>nodes.every(node=>getComputedStyle(node).animationName==='pet-breathe')));
+const stormAction=petDialog.getByRole('button',{name:'Показать приём «Грозовой разряд» · 8 уровень'});
+await stormAction.click();
+const stormFigure=petDialog.locator('[data-pet-stage="3"]');
+assert.equal(await stormFigure.getAttribute('data-pet-action'),'charge');
+assert.equal(await petDialog.locator('canvas').count(),1);
+await page.waitForFunction(()=>{
+ const canvas=document.querySelector('[role=dialog] [data-pet=storm][data-pet-stage="3"] canvas');
+ if(!canvas)return false;
+ const pixels=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;
+ return pixels.some((channel,index)=>index%4===3&&channel>0);
+});
+await stormAction.click();
+await stormFigure.locator('canvas').waitFor();
+assert.equal(await petDialog.locator('canvas').count(),1);
 await page.emulateMedia({reducedMotion:'reduce'});
 assert(await petDialog.locator('.pet-idle,.pet-blink').evaluateAll(nodes=>nodes.every(node=>getComputedStyle(node).animationName==='none')));
+await stormAction.click();
+assert.equal(await stormFigure.getAttribute('data-pet-action'),null);
+assert(await stormFigure.locator('canvas').evaluate(canvas=>canvas.getContext('2d')
+ .getImageData(0,0,120,120).data.some((channel,index)=>index%4===3&&channel>0)));
+assert(Math.abs(await stormFigure.evaluate(node=>node.getBoundingClientRect().width)-previewFrames[2])<1);
 await page.screenshot({path:join(output,'owner-pet-gallery-preview-1440.png'),fullPage:true});
 await page.keyboard.press('Escape');
 assert.equal(await petDialog.count(),0);
@@ -303,7 +325,7 @@ for(const width of [360,390,768,1440]){
  await page.keyboard.press('Escape');
 }
 await petSearch.fill('');
-console.log('PETS PASS: owner navigation, 45 loaded appearances, search, animated preview, reduced motion, focus restoration and mobile preview');
+console.log('PETS PASS: owner navigation, 45 loaded appearances, search, signature action and replay, reduced motion, focus restoration and mobile preview');
 
 await page.goto(base+'/app/pricing');await page.locator('#pricing-form').waitFor();
 await page.locator('[name=price_50]').fill('10000');await page.locator('#pricing-form button[type=submit]').click();

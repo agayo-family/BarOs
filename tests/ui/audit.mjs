@@ -37,7 +37,7 @@ click('#sidebar a[href="/app/pets"]');
 await until(()=>document.querySelector('[data-pet-gallery]'),'Owner pet gallery');
 const petSprites=[...document.querySelectorAll('[data-pet-gallery] .pet-sprite')];
 assert.deepEqual(petSprites.map(img=>img.getAttribute('src')),
- petCatalog.pets.flatMap(pet=>[1,2,3].map(stage=>`/static/v2/pets/${pet.id}-${stage}.svg`)));
+ petCatalog.pets.flatMap(pet=>[1,2,3].map(stage=>`/static/v2/pets/${pet.id}-${stage}.png`)));
 input('[data-pet-filter]','ГРОМИК');
 assert.equal(document.querySelectorAll('.pet-gallery-card:not([hidden])').length,1);
 click('[data-pet-preview="storm"]');
