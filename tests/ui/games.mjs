@@ -4,7 +4,8 @@ const base=process.env.BAROS_AUDIT_URL||'http://127.0.0.1:8147';
 const dom=new JSDOM('<div id="app"></div><div id="modal-root"></div><div id="toast-root"></div>',{url:base+'/app',pretendToBeVisual:true});
 for(const key of ['window','document','location','history','localStorage','sessionStorage','FormData','Event','CustomEvent','MouseEvent','HTMLElement'])globalThis[key]=dom.window[key];
 Object.defineProperty(globalThis,'navigator',{value:dom.window.navigator,configurable:true});globalThis.confirm=()=>true;dom.window.scrollTo=()=>{};dom.window.HTMLElement.prototype.scrollIntoView=function(){};
-dom.window.matchMedia=q=>({matches:q.includes('reduced-motion'),addEventListener(){},removeEventListener(){}});
+let reducedMotion=true;
+dom.window.matchMedia=q=>({matches:reducedMotion&&q.includes('reduced-motion'),addEventListener(){},removeEventListener(){}});
 const nativeFetch=globalThis.fetch,requests=[];let failAnswerOnce=false,failMentorOnce=false;
 globalThis.fetch=async(path,options={})=>{const url=new URL(path,base).href,headers=new Headers(options.headers||{}),cookie=dom.cookieJar.getCookieStringSync(base);if(cookie)headers.set('cookie',cookie);const res=await nativeFetch(url,{...options,headers});for(const c of res.headers.getSetCookie())dom.cookieJar.setCookieSync(c,base);requests.push({path:new URL(url).pathname,method:options.method||'GET',status:res.status});if(failAnswerOnce&&url.endsWith('/answer')){failAnswerOnce=false;throw new Error('Simulated lost response after server commit')}if(failMentorOnce&&url.endsWith('/mentor/messages')){failMentorOnce=false;throw new Error('Simulated lost mentor response after server commit')}return res};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -62,7 +63,20 @@ click('[data-profile-tab=pet]');click('[data-pet-picker]');assert.equal(document
 click('[data-choose-pet=ember]');click('[data-confirm-pet]');await until(()=>document.querySelector('.pet-home'),'Pet chosen');await until(()=>document.querySelector('.companion-bubble'),'Floating companion');
 const originalRandom=Math.random;Math.random=()=>.5;const phrases=new Set();
 for(let i=0;i<20;i++){click('.companion-bubble');phrases.add(e('[data-companion-phrase]').textContent);click('[data-companion-close]')}assert.equal(phrases.size,20,'Phrases do not repeat');
-Math.random=()=>.01;click('.companion-bubble');assert(e('.companion-popover').classList.contains('pet-trick'));click('[data-companion-close]');Math.random=originalRandom;
+dom.window.HTMLCanvasElement.prototype.getContext=()=>({
+ clearRect(){},save(){},translate(){},restore(){},fillRect(){},
+ beginPath(){},moveTo(){},lineTo(){},closePath(){},fill(){},
+});
+Math.random=()=>.01;click('.companion-bubble');
+assert(!document.querySelector('.companion-popover canvas'),'Reduced motion skips the automatic action');
+click('.companion-popover [data-pet-show-action]');
+assert(e('.companion-popover canvas'));
+assert(!document.querySelector('.companion-popover [data-pet-action]'),'Reduced motion displays a still effect');
+click('[data-companion-close]');
+assert(!document.querySelector('.companion-popover canvas'));
+reducedMotion=false;click('.companion-bubble');
+assert(e('.companion-popover [data-pet-action=breath] canvas'),'Opening the companion can play its action');
+click('[data-companion-close]');reducedMotion=true;Math.random=originalRandom;
 const {execFileSync}=await import('node:child_process');
 execFileSync(process.env.BAROS_TEST_PYTHON||'python',['-c',"import sys;from baros.db import SessionLocal;from baros.v2.models import Account;from baros.v2.growth import reward;db=SessionLocal();a=db.get(Account,int(sys.argv[1]));reward(db,a,'ui-seed-disposable-only','theory',300,160,theory=1);db.commit();db.close()",String(core.state.me.account.id)],{env:process.env});
 core.go('/app/profile');await until(()=>document.querySelector('.profile-hero')?.textContent.includes('Уровень 3'),'Profile refresh and level');
@@ -107,5 +121,5 @@ for(let i=0;i<distractors;i++)click('[data-eliminate-choice="'+i+'"]');
 assert(!e('[data-check-elimination]').disabled);
 click('[data-check-elimination]');
 await until(()=>document.querySelector('[data-game-next]'),'Elimination graded by API');
-assert(!requests.some(r=>r.status>=500));console.log('GAMES REAL API + DOM PASS: navigation after cards, eight modes, correctness/explanations, gentle mistakes, server progress, pause/resume, escaped theory, token undo, pair completion, mixed route, lost-response idempotent retry, no exam/theory credit, profile, 15 pets, no-repeat phrases, legend trick, shop, equipment, one pet swap, preference, hard truth, mentor identity/context/citations, escaped chat, double-tap protection and lost mentor response recovery; requests='+requests.length);
+assert(!requests.some(r=>r.status>=500));console.log('GAMES REAL API + DOM PASS: navigation after cards, eight modes, correctness/explanations, gentle mistakes, server progress, pause/resume, escaped theory, token undo, pair completion, mixed route, lost-response idempotent retry, no exam/theory credit, profile, 15 pets, no-repeat phrases, signature actions, shop, equipment, one pet swap, preference, hard truth, mentor identity/context/citations, escaped chat, double-tap protection and lost mentor response recovery; requests='+requests.length);
 core.state.cleanup?.();dom.window.close();process.exit(0);
