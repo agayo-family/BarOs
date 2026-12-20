@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload,defer
 from ..db import get_db
 from ..models import Course
-from .auth import check_venue_permission, actor,manager
+from .auth import check_venue_permission, actor,manager,venue_permissions
 from .models import DraftOrigin,SourceFile,CourseSettings,CourseProgram,CourseRevision,ImportedAssessment
 from .domain import dump,parse,require,digest,log,course_settings,payload,iso,positions
 from .source_review import fingerprint
@@ -27,11 +27,19 @@ class LinkIn(BaseModel):
     assessment_id:StrictInt|None=None
     edit_version:StrictInt
 
-def selected_sources(db,oid,ids):
+def _source_rows(db,oid,ids):
+    """Internal tenant-scoped lookup for server-only provenance comparisons."""
     ids=set(ids)
     rows=db.scalars(select(SourceFile).options(defer(SourceFile.content)).where(SourceFile.organization_id==oid,SourceFile.id.in_(ids)).order_by(SourceFile.id)).all() if ids else []
     require(len(rows)==len(ids),'Один из материалов удалён или относится к другому заведению',404)
     return rows
+
+def selected_sources(db,oid,ids,*,account):
+    """All user-selected source consumption must authorize before reading data."""
+    require(account.role in {'owner','manager'},'Только для управляющего',403)
+    if ids:check_venue_permission(db,account,oid,'uploads_manage')
+    return _source_rows(db,oid,ids)
+
 def snapshot(sources):
     return [{'id':s.id,'name':s.name,'fingerprint':fingerprint(s)} for s in sources]
 def record_origin(db,oid,kind,rid,sources):
@@ -42,12 +50,13 @@ def record_origin(db,oid,kind,rid,sources):
 def acknowledge_origin(db,oid,kind,rid):
     row=db.scalar(select(DraftOrigin).where(DraftOrigin.organization_id==oid,DraftOrigin.kind==kind,DraftOrigin.resource_id==rid))
     if row:
-        row.sources_json=dump(snapshot(selected_sources(db,oid,[s['id'] for s in parse(row.sources_json,[])])))
+        row.sources_json=dump(snapshot(_source_rows(db,oid,[s['id'] for s in parse(row.sources_json,[])])))
         row.review_required=False
 
 @router.get('/api/drafts')
 def drafts(request:Request,a=Depends(actor),db=Depends(get_db)):
     oid=manager(request,db,a)
+    can_read_sources=venue_permissions(db,a,oid,['uploads_manage'])['uploads_manage']
     origins={(r.kind,r.resource_id):r for r in db.scalars(select(DraftOrigin).where(DraftOrigin.organization_id==oid)).all()}
     sources={s.id:s for s in db.scalars(select(SourceFile).options(defer(SourceFile.content)).where(SourceFile.organization_id==oid)).all()}
     hashes={sid:fingerprint(s) for sid,s in sources.items()}
@@ -75,7 +84,10 @@ def drafts(request:Request,a=Depends(actor),db=Depends(get_db)):
     for item in items:
         origin=origins.get((item['kind'],item['id']))
         item['source_review_required']=bool(item.get('source_review_required') or origin and origin.review_required or any(hashes.get(s['id'])!=s['fingerprint'] for s in item['sources']))
-        item['origin_version']=digest(dump(parse(origin.sources_json,[]) if origin else []))
+        item['origin_version']=digest(dump(parse(origin.sources_json,[]) if origin else [])) if can_read_sources else ''
+        # Courses and review status remain available; raw source identities and
+        # fingerprints are not a substitute for the materials permission.
+        if not can_read_sources:item['sources']=[]
     return {'items':items,'courses':sum(x['kind']=='course' for x in items),'assessments':sum(x['kind']=='assessment' for x in items)}
 
 @router.put('/api/drafts/sources')
@@ -85,7 +97,7 @@ def edit_origin(data:OriginIn,request:Request,a=Depends(actor),db=Depends(get_db
     resource=db.scalar(query.with_for_update() if data.kind=='assessment' else query)
     require(resource,'Черновик не найден',404)
     if data.kind=='course':db.scalar(select(CourseSettings).where(CourseSettings.course_id==resource.id).with_for_update())
-    src=selected_sources(db,oid,data.source_ids)
+    src=selected_sources(db,oid,data.source_ids,account=a)
     row=db.scalar(select(DraftOrigin).where(DraftOrigin.organization_id==oid,DraftOrigin.kind==data.kind,DraftOrigin.resource_id==resource.id).with_for_update())
     require(data.origin_version==digest(dump(parse(row.sources_json,[]) if row else [])),'Привязка изменена в другом окне. Обновите список.',409)
     if row:row.sources_json=dump(snapshot(src))
@@ -102,7 +114,7 @@ def edit_origin(data:OriginIn,request:Request,a=Depends(actor),db=Depends(get_db
 
 @router.post('/api/drafts/materials')
 def materials(data:SourcesIn,request:Request,a=Depends(actor),db=Depends(get_db)):
-    oid=manager(request,db,a);check_venue_permission(db,a,oid,'uploads_manage');src=selected_sources(db,oid,data.source_ids)
+    oid=manager(request,db,a);check_venue_permission(db,a,oid,'uploads_manage');src=selected_sources(db,oid,data.source_ids,account=a)
     require(src,'Выберите материалы')
     require(all(s.extraction_status=='ready' and s.text.strip() for s in src),'Проверьте и сохраните распознанный текст материалов')
     text='# Материалы для подготовки обучения\n\nПодготовьте обучение по источникам. Не выдумывайте факты, цифры, составы и правила. Неизвестное оформите вопросами к управляющему. Пишите простыми словами. Используйте правдоподобные ответы сопоставимой длины и письменные ситуации с рубриками. Не добавляйте домашние задания в теорию.\n\n'
@@ -113,8 +125,7 @@ def materials(data:SourcesIn,request:Request,a=Depends(actor),db=Depends(get_db)
 @router.post('/api/assessments')
 def create(data:CreateIn,request:Request,a=Depends(actor),db=Depends(get_db)):
     oid=manager(request,db,a,'courses_manage',True)
-    if data.source_ids:check_venue_permission(db,a,oid,'uploads_manage')
-    src=selected_sources(db,oid,data.source_ids)
+    src=selected_sources(db,oid,data.source_ids,account=a)
     title=data.title.strip();require(len(title)>=2,'Укажите название теста')
     p={'title':title,'description':'','instructions':'','positions':positions(data.positions),'sections':[{'id':'main','title':'Проверка знаний','instructions':''}],'tasks':[],'time_limit_minutes':60,'max_attempts':3,'passing_score':80,'sequential_sections':True}
     t=ImportedAssessment(organization_id=oid,title=title,payload=dump(p));db.add(t);db.flush();record_origin(db,oid,'assessment',t.id,src)
@@ -132,5 +143,10 @@ def link(cid:int,data:LinkIn,request:Request,a=Depends(actor),db=Depends(get_db)
     else:meta.pop('written_assessment_id',None)
     if row:row.payload=dump(meta)
     else:db.add(CourseProgram(course_id=cid,payload=dump(meta)))
-    cfg.edit_version+=1;log(db,a,oid,'Изменена итоговая проверка курса',course_id=cid);db.commit()
+    cfg.edit_version+=1;log(db,a,oid,'Изменена итоговая проверка курса',course_id=cid)
+    can_read_sources=venue_permissions(db,a,oid,['uploads_manage'])['uploads_manage']
+    db.commit()
+    if not can_read_sources:
+        # Only remove source identities from the returned copy, not from storage.
+        if 'source_review' in meta:meta['source_review'].pop('source_ids',None)
     return {'ok':True,'edit_version':cfg.edit_version,'program':meta}

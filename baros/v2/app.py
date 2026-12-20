@@ -18,7 +18,9 @@ from ..models import Organization, Employee, Course, User
 from ..security import hash_password, verify_password
 from .models import *
 from .domain import *
-from .auth import actor, owner, manager, tenant, rate, ip, make_session, COOKIE, check_venue_permission, venue_permissions
+from .auth import (actor, owner, manager, tenant, rate, ip, make_session, COOKIE,
+                   check_venue_permission, venue_permissions, lock_account,
+                   revoke_recovery_links, current_recovery)
 from .schemas import *
 from . import ai
 
@@ -126,7 +128,9 @@ def setup(data:SetupIn,request:Request,db=Depends(get_db)):
 def login(data:LoginIn,request:Request,db=Depends(get_db)):
     rate(db,'login:'+ip(request)+':'+data.login.lower(),12)
     rate(db,'login-ip:'+ip(request),80)
-    a=db.scalar(select(Account).where(Account.login==data.login.lower()))
+    # The lock also covers verification + session creation; an old-password
+    # login cannot create a new session after a concurrent recovery.
+    a=lock_account(db,login=data.login.lower())
     valid=verify_password(data.password,a.password_hash if a else hash_password('no-account-dummy'))
     require(a and a.active and valid,'Неверный логин или пароль',401)
     response=JSONResponse({'ok':True}); make_session(db,response,a); return response
@@ -141,7 +145,12 @@ def recover_owner(data:OwnerRecoveryIn,request:Request,db=Depends(get_db)):
             'Неверный ключ восстановления',403)
     # Lock the existing owner; an unauthenticated caller cannot choose a role or
     # account ID, and recovery never creates a new owner or replaces venue data.
-    owners=db.scalars(select(Account).where(Account.role=='owner').order_by(Account.id).with_for_update()).all()
+    if db.get_bind().dialect.name=='sqlite':
+        from sqlalchemy import update
+        db.execute(update(Account).where(Account.role=='owner').values(password_hash=Account.password_hash)
+                   .execution_options(synchronize_session=False))
+    owners=db.scalars(select(Account).where(Account.role=='owner').order_by(Account.id).with_for_update()
+                     .execution_options(populate_existing=True)).all()
     require(owners,'Кабинет владельца ещё не создан',409)
     account=owners[0] if len(owners)==1 else next((a for a in owners if a.login==data.login.lower()),None)
     require(account,'Несколько владельцев: укажите логин нужного кабинета',409)
@@ -155,6 +164,7 @@ def recover_owner(data:OwnerRecoveryIn,request:Request,db=Depends(get_db)):
     account.password_hash=hash_password(data.password)
     account.active=True
     db.execute(delete(LoginSession).where(LoginSession.account_id==account.id))
+    revoke_recovery_links(db,account.id)
     if used: used.value=fingerprint
     else: db.add(Setting(key='owner_recovery_token_used',value=fingerprint))
     log(db,account,None,'Владелец восстановил доступ')
@@ -192,6 +202,11 @@ def join(data:JoinIn,request:Request,db=Depends(get_db)):
 def invite_info(token:str,db=Depends(get_db)):
     invite=db.scalar(select(Invite).where(Invite.token_hash==digest(token),Invite.used_at.is_(None),Invite.expires_at>now()))
     require(invite,'Ссылка использована или истекла. Запросите новую у владельца.',404)
+    if invite.kind=='recovery':
+        account=db.get(Account,invite.account_id) if invite.account_id is not None else None
+        require(account and account.active and account.role in {'manager','employee'} and
+                account.organization_id==invite.organization_id and current_recovery(db,invite),
+                'Ссылка использована или истекла. Запросите новую у владельца.',404)
     org=db.get(Organization,invite.organization_id)
     return {'organization':org.name,'kind':invite.kind}
 
@@ -199,20 +214,42 @@ def invite_info(token:str,db=Depends(get_db)):
 @app.post('/api/invites/{token}')
 def accept_invite(token:str,data:InviteIn,request:Request,db=Depends(get_db)):
     rate(db,'invite:'+ip(request),15)
-    inv=db.scalar(select(Invite).where(Invite.token_hash==digest(token)).with_for_update())
+    # Read only the routing fields first: every recovery writer locks the
+    # account BEFORE the invite. Locking a token alone cannot serialize two
+    # different links for the same account.
+    token_hash=digest(token)
+    hint=db.execute(select(Invite.kind,Invite.account_id).where(Invite.token_hash==token_hash)).first()
+    require(hint,'Ссылка использована или истекла',410)
+    a=None
+    if hint.kind=='recovery':
+        require(hint.account_id is not None,'Ссылка использована или истекла',410)
+        a=lock_account(db,account_id=hint.account_id)
+    elif db.get_bind().dialect.name=='sqlite':
+        # Same single-use guarantee for ordinary invitations in local SQLite.
+        from sqlalchemy import update
+        db.execute(update(Invite).where(Invite.token_hash==token_hash).values(token_hash=Invite.token_hash)
+                   .execution_options(synchronize_session=False))
+    inv=db.scalar(select(Invite).where(Invite.token_hash==token_hash).with_for_update()
+                  .execution_options(populate_existing=True))
     require(inv and not inv.used_at and inv.expires_at>now(),'Ссылка использована или истекла',410)
     require(settings(db,inv.organization_id).status not in {'suspended','archived'},'Заведение недоступно',403)
     secret=secrets.token_urlsafe(18)
     if inv.kind=='recovery':
-        a=db.get(Account,inv.account_id); require(a and a.active,'Аккаунт недоступен',403)
+        require(a and a.active and a.id==inv.account_id and a.role in {'manager','employee'} and
+                a.organization_id==inv.organization_id,'Аккаунт недоступен',403)
+        require(current_recovery(db,inv),'Ссылка использована или истекла',410)
         a.name=data.name;a.password_hash=hash_password(secret)
         db.execute(delete(LoginSession).where(LoginSession.account_id==a.id))
+        # Mark the accepted link and every other outstanding recovery link in
+        # the same transaction as the password/session changes.
+        revoke_recovery_links(db,a.id)
     else:
+        require(inv.kind=='manager','Ссылка использована или истекла',410)
         a=Account(organization_id=inv.organization_id,name=data.name,login='manager-'+secrets.token_hex(5),role='manager',password_hash=hash_password(secret))
         db.add(a);db.flush()
         db.add(VenueMembership(account_id=a.id, organization_id=inv.organization_id))
         db.get(Organization,inv.organization_id).name=data.organization
-    inv.used_at=now()
+    if not inv.used_at:inv.used_at=now()
     log(db,a,inv.organization_id,'Приглашение принято',kind=inv.kind)
     response=JSONResponse({'ok':True,'login':a.login,'recovery_key':secret})
     make_session(db,response,a);return response
@@ -261,12 +298,18 @@ def me(request:Request,a=Depends(actor),db=Depends(get_db)):
 
 @app.put('/api/profile')
 def profile(data:ProfileIn,request:Request,a=Depends(actor),db=Depends(get_db)):
+    a=lock_account(db,account_id=a.id)
+    session_hash=digest(request.cookies.get(COOKIE,''))
+    session=db.get(LoginSession,session_hash,populate_existing=True)
+    require(a and a.active and session and session.account_id==a.id and session.expires_at>now(),
+            'Войдите в аккаунт',401)
     a.name=data.name
     if data.new_password:
         require(verify_password(data.current_password,a.password_hash),'Текущий пароль указан неверно')
         require(len(data.new_password)>=10,'Новый пароль: минимум 10 символов')
         a.password_hash=hash_password(data.new_password)
-        db.execute(delete(LoginSession).where(LoginSession.account_id==a.id,LoginSession.token_hash!=digest(request.cookies.get(COOKIE,''))))
+        db.execute(delete(LoginSession).where(LoginSession.account_id==a.id,LoginSession.token_hash!=session_hash))
+        revoke_recovery_links(db,a.id)
     if a.employee_id: db.get(Employee,a.employee_id).name=data.name
     db.commit();return {'ok':True}
 
@@ -350,7 +393,7 @@ def staff(request:Request,a=Depends(actor),db=Depends(get_db)):
 @app.put('/api/staff/{account_id}')
 def edit_staff(account_id:int,data:StaffIn,request:Request,a=Depends(actor),db=Depends(get_db)):
     oid=manager(request,db,a,'employees_manage',True)
-    employee=db.get(Account,account_id);require(employee and employee.organization_id==oid,'Сотрудник не найден',404)
+    employee=lock_account(db,account_id=account_id,organization_id=oid);require(employee,'Сотрудник не найден',404)
     require(employee.role=='employee' or a.role=='owner','Управляющий может изменять только сотрудников',403)
     require(employee.role!='owner','Нельзя изменять владельца',403)
     if data.active and not employee.active and employee.role=='employee':
@@ -365,7 +408,9 @@ def edit_staff(account_id:int,data:StaffIn,request:Request,a=Depends(actor),db=D
     else:
         require(set(data.permissions)<=set(PERMISSIONS),'Неизвестное разрешение')
         employee.permissions_json=dump(data.permissions)
-    if not data.active: db.execute(delete(LoginSession).where(LoginSession.account_id==employee.id))
+    if not data.active:
+        db.execute(delete(LoginSession).where(LoginSession.account_id==employee.id))
+        revoke_recovery_links(db,employee.id)
     ensure_enrollments(db,employee)
     log(db,a,oid,'Изменён сотрудник',account_id=employee.id,active=employee.active,positions=parse(employee.positions_json,[]))
     db.commit();return account_data(employee)
@@ -374,10 +419,11 @@ def edit_staff(account_id:int,data:StaffIn,request:Request,a=Depends(actor),db=D
 @app.post('/api/staff/{account_id}/recovery')
 def staff_recovery(account_id:int,request:Request,a=Depends(actor),db=Depends(get_db)):
     oid=manager(request,db,a,'employees_manage',True)
-    target=db.get(Account,account_id);require(target and target.organization_id==oid,'Аккаунт не найден',404)
+    target=lock_account(db,account_id=account_id,organization_id=oid);require(target,'Аккаунт не найден',404)
     require(target.role=='employee' or a.role=='owner','Только владелец восстанавливает доступ управляющего',403)
-    require(target.role!='owner','Недоступное действие',403)
+    require(target.role!='owner' and target.active,'Недоступное действие',403)
     token=secrets.token_urlsafe(32)
+    revoke_recovery_links(db,target.id)
     db.add(Invite(organization_id=oid,account_id=target.id,kind='recovery',token_hash=digest(token),expires_at=now()+timedelta(hours=24)))
     log(db,a,oid,'Создана ссылка восстановления',account_id=target.id);db.commit();return {'url':'/invite/'+token}
 

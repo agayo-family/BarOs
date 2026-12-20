@@ -187,9 +187,11 @@ def save_checkpoint(job_id, token, checkpoint, phase, progress):
 def persist_course(db, job, cp):
     if not cp.get('lessons'): return
     if job.course_id:
-        c=db.get(Course,job.course_id)
+        c=db.scalar(select(Course).where(Course.id==job.course_id,Course.organization_id==job.organization_id))
+        if not c:
+            raise ValueError('Черновик недоступен в этом заведении.')
         settings=db.scalar(select(CourseSettings).where(CourseSettings.course_id==job.course_id).with_for_update())
-        if not c or not settings or settings.edit_version!=1 or settings.version!=0 or c.published:
+        if not settings or settings.edit_version!=1 or settings.version!=0 or c.published:
             raise ValueError('Черновик уже редактировали. Сохранённый результат нельзя записать поверх ваших изменений.')
         db.execute(delete(Lesson).where(Lesson.course_id==c.id))
         db.execute(delete(Question).where(Question.course_id==c.id))
@@ -210,7 +212,7 @@ def persist_course(db, job, cp):
     from .source_review import fingerprint
     changed=[]
     for sid,previous in cp.get('source_fingerprints',{}).items():
-        source=db.get(SourceFile,int(sid))
+        source=db.scalar(select(SourceFile).where(SourceFile.id==int(sid),SourceFile.organization_id==job.organization_id))
         if not source or fingerprint(source)!=previous:changed.append(int(sid))
     if changed:program['source_review']={'required':True,'source_ids':changed,'reason':'updated'}
     row=db.get(CourseProgram,c.id)

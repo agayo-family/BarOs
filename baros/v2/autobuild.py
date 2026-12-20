@@ -59,9 +59,12 @@ def assemble(sources,title,roles):
 
 @router.post('/api/drafts/assemble')
 def build(body:BuildIn,request:Request,a=Depends(actor),db=Depends(get_db)):
-    oid=manager(request,db,a,'courses_manage',True);roles=positions(body.positions)
+    # rate() commits; authorize and acquire the venue membership lock afterwards.
     rate(db,'source-assembly:'+str(a.id),10,3600)
-    sources=selected_sources(db,oid,body.source_ids)
+    db.refresh(a)
+    require(a.active,'Доступ к аккаунту отключён',403)
+    oid=manager(request,db,a,'courses_manage',True);roles=positions(body.positions)
+    sources=selected_sources(db,oid,body.source_ids,account=a)
     require(all(s.extraction_status=='ready' and s.text.strip() for s in sources),'Сначала проверьте распознанный текст каждого материала')
     require(sum(len(s.text) for s in sources)<=200000,'Выберите меньше материалов',413)
     data,assessment,cards=assemble(sources,body.title,roles)

@@ -2,11 +2,11 @@ import os
 import secrets
 from datetime import timedelta
 from fastapi import Depends, HTTPException, Request
-from sqlalchemy import select, delete, update
+from sqlalchemy import select, delete, update, func
 from sqlalchemy.exc import IntegrityError
 from ..db import get_db
 from ..config import COOKIE_SECURE
-from .models import Account, LoginSession, RateBucket, VenueMembership, VenueSettings, GroupMembership, GroupVenue
+from .models import Account, LoginSession, RateBucket, VenueMembership, VenueSettings, GroupMembership, GroupVenue, Invite
 from .domain import now, digest, settings, parse, require
 
 SESSION_DAYS = 14
@@ -20,6 +20,41 @@ def make_session(db, response, account):
     db.commit()
     response.set_cookie(COOKIE, raw, httponly=True, secure=COOKIE_SECURE, samesite='lax', max_age=SESSION_DAYS*86400, path='/')
     return csrf
+
+
+def lock_account(db, *, account_id=None, login=None, organization_id=None):
+    """Serialize credentials/session mutations on an account, not on individual invites.
+
+    SQLite ignores SELECT FOR UPDATE; acquire its write lock before the fresh
+    read using a no-op update. PostgreSQL uses an ordinary row lock.
+    """
+    if (account_id is None) == (login is None):
+        raise ValueError("Identify exactly one account")
+    conditions = [Account.id == account_id if account_id is not None else Account.login == login]
+    if organization_id is not None:
+        conditions.append(Account.organization_id == organization_id)
+    if db.get_bind().dialect.name == 'sqlite':
+        db.execute(update(Account).where(*conditions).values(password_hash=Account.password_hash)
+                   .execution_options(synchronize_session=False))
+    return db.scalar(select(Account).where(*conditions).with_for_update()
+                     .execution_options(populate_existing=True))
+
+
+def revoke_recovery_links(db, account_id, at=None):
+    """Retire outstanding recovery links without removing their audit history.
+
+    Call while holding the target account lock. Manager invitations are untouched.
+    """
+    db.execute(update(Invite).where(Invite.account_id == account_id, Invite.kind == 'recovery',
+                                    Invite.used_at.is_(None)).values(used_at=at or now()))
+
+
+def current_recovery(db, invite):
+    # Pre-existing duplicate links from older releases must not become usable
+    # after a newer link has been consumed or expired.
+    latest = db.scalar(select(func.max(Invite.id)).where(
+        Invite.account_id == invite.account_id, Invite.kind == 'recovery'))
+    return latest == invite.id
 
 
 def actor(request: Request, db=Depends(get_db)):
