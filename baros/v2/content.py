@@ -14,7 +14,7 @@ from ..db import get_db
 from ..models import Organization, Course, Lesson, Question
 from .models import *
 from .domain import *
-from .auth import check_venue_permission, actor, manager
+from .auth import check_venue_permission, actor, manager, venue_permissions
 from .schemas import *
 from .extraction import extract, validate_file, MIMES
 from . import ai
@@ -183,7 +183,11 @@ def course(cid:int,request:Request,a=Depends(actor),db=Depends(get_db)):
     standard = db.execute(select(GroupStandard.title, GroupStandard.version).join(
         GroupDistribution, GroupDistribution.standard_id == GroupStandard.id
     ).where(GroupDistribution.course_id == cid)).first()
-    return {**({'group_standard': {'title': standard.title, 'version': standard.version}} if standard else {}), **payload(db,c),**{k:v for k,v in course_card(db,c).items() if k not in {'lessons','questions'}},'source_ids':parse(course_settings(db,c).source_ids_json,[])}
+    can_read_sources=venue_permissions(db,a,oid,['uploads_manage'])['uploads_manage']
+    data={**({'group_standard': {'title': standard.title, 'version': standard.version}} if standard else {}), **payload(db,c),**{k:v for k,v in course_card(db,c).items() if k not in {'lessons','questions'}},'source_ids':parse(course_settings(db,c).source_ids_json,[]) if can_read_sources else []}
+    if not can_read_sources and 'source_review' in (data.get('program') or {}):
+        data['program']['source_review'].pop('source_ids',None)
+    return data
 
 
 def save_course(db,c,data):
@@ -352,25 +356,28 @@ async def upload(request:Request,file:UploadFile=File(...),roles:str=Form('["all
     return source_card(rec)
 
 
-def get_source(db,oid,sid):
-    s=db.get(SourceFile,sid);require(s and s.organization_id==oid,'Материал не найден',404);return s
+def get_source(db,oid,sid,*,account):
+    require(account.role in {'owner','manager'},'Только для управляющего',403)
+    check_venue_permission(db,account,oid,'uploads_manage')
+    s=db.scalar(select(SourceFile).where(SourceFile.id==sid,SourceFile.organization_id==oid))
+    require(s,'Материал не найден',404);return s
 
 
 @router.get('/api/sources/{sid}')
 def source(sid:int,request:Request,a=Depends(actor),db=Depends(get_db)):
-    oid=manager(request,db,a);check_venue_permission(db,a,oid,'uploads_manage');s=get_source(db,oid,sid);return {**source_card(s),'text':s.text}
+    oid=manager(request,db,a);s=get_source(db,oid,sid,account=a);return {**source_card(s),'text':s.text}
 
 
 @router.get('/api/sources/{sid}/download')
 def download(sid:int,request:Request,a=Depends(actor),db=Depends(get_db)):
     from urllib.parse import quote
-    oid=manager(request,db,a);check_venue_permission(db,a,oid,'uploads_manage');s=get_source(db,oid,sid);require(s.content is not None,'Оригинал старого файла не сохранился',404)
+    oid=manager(request,db,a);s=get_source(db,oid,sid,account=a);require(s.content is not None,'Оригинал старого файла не сохранился',404)
     return Response(s.content,media_type='application/octet-stream',headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(s.name)})
 
 
 @router.put('/api/sources/{sid}')
 def update_source(sid:int,data:SourceUpdate,request:Request,a=Depends(actor),db=Depends(get_db)):
-    oid=manager(request,db,a,'uploads_manage',True);s=get_source(db,oid,sid)
+    oid=manager(request,db,a,'uploads_manage',True);s=get_source(db,oid,sid,account=a)
     roles=dump(positions(data.positions))
     changed=s.text!=data.text or parse(s.positions_json,[])!=parse(roles,[])
     affected=source_review.mark_changed(db,oid,sid,'updated') if changed else 0
@@ -380,22 +387,22 @@ def update_source(sid:int,data:SourceUpdate,request:Request,a=Depends(actor),db=
 
 @router.delete('/api/sources/{sid}')
 def delete_source(sid:int,request:Request,a=Depends(actor),db=Depends(get_db)):
-    oid=manager(request,db,a,'uploads_manage',True);s=get_source(db,oid,sid)
+    oid=manager(request,db,a,'uploads_manage',True);s=get_source(db,oid,sid,account=a)
     pending=db.scalars(select(Job).where(Job.organization_id==oid,Job.status.in_(['queued','running']))).all() if os.getenv('BAROS_AI_ENABLED','0')=='1' else []
     require(not any(sid in parse(j.source_ids_json,[]) for j in pending),'Материал используется в текущей генерации. Дождитесь её завершения.',409)
     affected=source_review.mark_changed(db,oid,sid,'deleted')
     db.delete(s);log(db,a,oid,'Удалён исходный файл',source_id=sid,courses_to_review=affected);db.commit();return {'ok':True,'courses_to_review':affected}
 
 
-def job_card(j):
+def job_card(j,can_read_sources=False):
     cp=parse(j.checkpoint)
     count=len(cp.get('questions',[]))
     theory=100 if cp.get('lessons') else (5 if j.status=='running' else 0)
     bank=min(100,math.floor(100*count/max(1,j.target)))
     overall=100 if j.status=='succeeded' else min(95,round(.15*theory+.8*bank))
-    return {'id':j.id,'status':j.status,'phase':j.phase,'progress':overall,'target':j.target,'questions':count,
+    return {'id':j.id,'status':j.status,'phase':j.phase if can_read_sources else '', 'progress':overall,'target':j.target,'questions':count,
             'theory_progress':theory,'questions_progress':bank,'model_used':cp.get('model_used',''),
-            'course_id':j.course_id,'error':j.error,'created_at':iso(j.created_at),'limitations':cp.get('limitations',[]),'calls':j.call_count}
+            'course_id':j.course_id,'error':j.error if can_read_sources else '', 'created_at':iso(j.created_at),'limitations':cp.get('limitations',[]) if can_read_sources else [],'calls':j.call_count}
 
 
 @router.get('/api/jobs')
@@ -403,7 +410,8 @@ def jobs(request:Request,a=Depends(actor),db=Depends(get_db)):
     oid=manager(request,db,a)
     from .ai_budget import overview
     from .ai_providers import overview as compatible_usage, public_status
-    return {'ai':ai.status(),'usage':overview(db,None if a.role=='owner' else oid),'compatible_usage':compatible_usage(db,None if a.role=='owner' else oid),'mentor':public_status(),'jobs':[job_card(j) for j in db.scalars(select(Job).where(Job.organization_id==oid).order_by(Job.created_at.desc()).limit(30)).all()]}
+    can_read_sources=venue_permissions(db,a,oid,['uploads_manage'])['uploads_manage']
+    return {'ai':ai.status(),'usage':overview(db,None if a.role=='owner' else oid),'compatible_usage':compatible_usage(db,None if a.role=='owner' else oid),'mentor':public_status(),'jobs':[job_card(j,can_read_sources) for j in db.scalars(select(Job).where(Job.organization_id==oid).order_by(Job.created_at.desc()).limit(30)).all()]}
 
 
 @router.post('/api/jobs')
@@ -428,7 +436,7 @@ def generate(data:GenerateIn,request:Request,a=Depends(actor),db=Depends(get_db)
     from .ai_vision import needs_vision, available
     vision_ids=[];source_fingerprints={}
     for sid in dict.fromkeys(data.source_ids):
-        source=get_source(db,oid,sid)
+        source=get_source(db,oid,sid,account=a)
         source_fingerprints[str(sid)]=source_review.fingerprint(source)
         if source.content and needs_vision(source) and available():
             vision_ids.append(sid);continue
@@ -438,7 +446,7 @@ def generate(data:GenerateIn,request:Request,a=Depends(actor),db=Depends(get_db)
     target=data.question_target or ai.question_target(context)
     j=Job(id=secrets.token_urlsafe(24),organization_id=oid,account_id=a.id,context=context,positions_json=dump(pos),
           target=target,source_ids_json=dump(data.source_ids),checkpoint=dump({'is_intro':data.interview and not data.source_ids,'vision_ids':vision_ids,'explicit_target':data.question_target is not None,'source_fingerprints':source_fingerprints}))
-    db.add(j);log(db,a,oid,'Запущен AI-методист',job_id=j.id,target=target);db.commit();return job_card(j)
+    db.add(j);log(db,a,oid,'Запущен AI-методист',job_id=j.id,target=target);db.commit();return job_card(j,can_read_sources=True)
 
 
 @router.post('/api/jobs/{jid}/retry')
@@ -454,7 +462,7 @@ def retry(jid:str,request:Request,a=Depends(actor),db=Depends(get_db)):
     require(configured,'Сейчас не удалось создать обучение. Попробуйте другой способ.',503)
     require(not db.scalar(select(Job.id).where(Job.organization_id==oid,Job.status.in_(['queued','running']))),'Уже создаётся обучение',409)
     j.status='queued';j.error='';j.phase='Продолжаем с сохранённого шага';j.lease_token=None;j.lease_until=None
-    log(db,a,oid,'AI-генерация продолжена',job_id=j.id);db.commit();return job_card(j)
+    log(db,a,oid,'AI-генерация продолжена',job_id=j.id);db.commit();return job_card(j,can_read_sources=True)
 
 
 @router.get('/api/ai/usage')

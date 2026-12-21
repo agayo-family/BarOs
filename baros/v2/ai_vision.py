@@ -72,8 +72,12 @@ async def augment(job_id, token, cp, context, save):
     for sid in cp.get('vision_ids', []):
         if sid in done: continue
         with SessionLocal() as db:
-            job = db.get(Job, job_id); source = db.get(SourceFile, sid)
-            if not source or source.organization_id != job.organization_id or not source.content:
+            job = db.get(Job, job_id)
+            if not job or job.lease_token != token:
+                raise ValueError('Задача передана другому процессу')
+            source = db.scalar(select(SourceFile).where(SourceFile.id == sid,
+                                                        SourceFile.organization_id == job.organization_id))
+            if not source or not source.content:
                 raise ValueError('Исходное изображение недоступно. Проверьте материалы и создайте новое обучение.')
             raw, name, oid, aid = source.content, source.name, job.organization_id, job.account_id
             snapshot = hashlib.sha256(raw).hexdigest()
@@ -106,14 +110,16 @@ async def augment(job_id, token, cp, context, save):
         context += f'\nМАТЕРИАЛ: {name}\n{clean}\n'
         if len(context) > 90000: raise ValueError('Распознано более 90 000 символов. Разделите материалы на несколько курсов.')
         with SessionLocal() as db:
-            source = db.get(SourceFile, sid)
+            job = db.scalar(select(Job).where(Job.id == job_id).with_for_update())
+            if not job or job.lease_token != token:
+                raise ValueError('Задача передана другому процессу')
+            source = db.scalar(select(SourceFile).where(SourceFile.id == sid,
+                                                        SourceFile.organization_id == job.organization_id))
             if source and source.content and hashlib.sha256(source.content).hexdigest() == snapshot and source.text == old_text:
                 source.text = text; source.extraction_status = 'ready'
                 source.warning = 'Распознано AI. Проверьте названия, числа и единицы.'+(' Неясности: '+'; '.join(warnings)[:350] if warnings else '')
                 from .source_review import fingerprint
                 cp.setdefault('source_fingerprints',{})[str(sid)]=fingerprint(source)
-            job = db.get(Job, job_id)
-            if job.lease_token != token: raise ValueError('Задача передана другому процессу')
             job.context = context
             done.append(sid); cp['limitations'] = list(dict.fromkeys(cp.get('limitations', [])+warnings))[:20]
             job.checkpoint = dump(cp); db.commit()
